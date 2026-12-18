@@ -88,42 +88,6 @@ impl<'ast, 'a> PreProcessor<'ast, 'a> {
     false
   }
 
-  /// split `var a = 1, b = 2;` into `var a = 1; var b = 2;`
-  fn split_var_declaration(
-    &self,
-    var_decl: &mut ast::VariableDeclaration<'ast>,
-    named_decl_span: Option<Span>,
-  ) -> Vec<Statement<'ast>> {
-    // Keep the original statement span on the first replacement (on the export
-    // wrapper when there is one, on the declaration itself otherwise) so
-    // comments attached to the statement's start position stay attached.
-    let var_decl_span = var_decl.span;
-    var_decl
-      .declarations
-      .take_in(self)
-      .into_iter()
-      .enumerate()
-      .map(|(i, declarator)| {
-        let new_decl = ast::VariableDeclaration::boxed(
-          if i == 0 && named_decl_span.is_none() { var_decl_span } else { SPAN },
-          var_decl.kind,
-          oxc::allocator::Vec::from_iter_in([declarator], self),
-          var_decl.declare,
-          self,
-        );
-        if let Some(named_decl_span) = named_decl_span {
-          Statement::new_export_declaration(
-            if i == 0 { named_decl_span } else { SPAN },
-            Declaration::VariableDeclaration(new_decl),
-            self,
-          )
-        } else {
-          Statement::VariableDeclaration(new_decl)
-        }
-      })
-      .collect_vec()
-  }
-
   fn should_split_var_declaration(var_decl: &ast::VariableDeclaration<'ast>) -> bool {
     var_decl.declarations.len() > 1
       && var_decl
@@ -133,7 +97,7 @@ impl<'ast, 'a> PreProcessor<'ast, 'a> {
   }
 
   /// Decide whether a single statement should be split into one statement per
-  /// declarator, and if so produce the replacement statements.
+  /// declarator, and if so return the statements after the first one.
   ///
   /// The decision is made here — at the statement level, where the full
   /// statement (export wrapper included) is visible — so every statement is
@@ -155,25 +119,40 @@ impl<'ast, 'a> PreProcessor<'ast, 'a> {
   /// statement info, so splitting them only matters for `keepNames`. The split is
   /// limited to plain identifier bindings because destructuring has binding-time
   /// effects that are not represented after the declarator is isolated.
-  fn split_multi_declarator(
+  fn split_off_extra_declarators(
     &self,
     stmt: &mut Statement<'ast>,
     top_level: bool,
   ) -> Option<Vec<Statement<'ast>>> {
-    match stmt {
+    let (var_decl, exported) = match stmt {
       Statement::ExportDeclaration(export_decl) => {
-        let export_decl_span = export_decl.span;
         let Declaration::VariableDeclaration(var_decl) = &mut export_decl.declaration else {
           return None;
         };
-        Self::should_split_var_declaration(var_decl)
-          .then(|| self.split_var_declaration(var_decl, Some(export_decl_span)))
+        (var_decl, true)
       }
-      Statement::VariableDeclaration(var_decl) => ((top_level || self.keep_names)
-        && Self::should_split_var_declaration(var_decl))
-      .then(|| self.split_var_declaration(var_decl, None)),
-      _ => None,
+      Statement::VariableDeclaration(var_decl) if top_level || self.keep_names => (var_decl, false),
+      _ => return None,
+    };
+    if !Self::should_split_var_declaration(var_decl) {
+      return None;
     }
+    let var_decl = var_decl.as_mut();
+    let extra = var_decl.declarations.drain(1..).map(|declarator| {
+      let new_decl = ast::VariableDeclaration::boxed(
+        SPAN,
+        var_decl.kind,
+        oxc::allocator::Vec::from_iter_in([declarator], self),
+        var_decl.declare,
+        self,
+      );
+      if exported {
+        Statement::new_export_declaration(SPAN, Declaration::VariableDeclaration(new_decl), self)
+      } else {
+        Statement::VariableDeclaration(new_decl)
+      }
+    });
+    Some(extra.collect_vec())
   }
 }
 
@@ -206,12 +185,14 @@ impl<'ast> VisitJsMut<'ast> for PreProcessor<'ast, '_> {
         continue;
       }
       walk_js_mut::walk_statement(self, &mut stmt);
-      if let Some(split) = self.split_multi_declarator(&mut stmt, true) {
-        self.top_level_stmt_temp_storage.extend(split);
-      } else if stmt.is_module_declaration_with_source() {
+      if stmt.is_module_declaration_with_source() {
         program.body.push(stmt);
       } else {
+        let extra = self.split_off_extra_declarators(&mut stmt, true);
         self.top_level_stmt_temp_storage.push(stmt);
+        if let Some(extra) = extra {
+          self.top_level_stmt_temp_storage.extend(extra);
+        }
       }
     }
     program.body.extend(std::mem::take(&mut self.top_level_stmt_temp_storage));
@@ -226,7 +207,8 @@ impl<'ast> VisitJsMut<'ast> for PreProcessor<'ast, '_> {
       return;
     }
     walk_js_mut::walk_statement(self, it);
-    if let Some(split) = self.split_multi_declarator(it, false) {
+    if let Some(extra) = self.split_off_extra_declarators(it, false) {
+      let split = std::iter::once(it.take_in(self)).chain(extra);
       *it =
         Statement::new_block_statement(SPAN, oxc::allocator::Vec::from_iter_in(split, self), self);
     }
@@ -247,10 +229,10 @@ impl<'ast> VisitJsMut<'ast> for PreProcessor<'ast, '_> {
         continue;
       }
       walk_js_mut::walk_statement(self, &mut stmt);
-      if let Some(split) = self.split_multi_declarator(&mut stmt, false) {
-        it.extend(split);
-      } else {
-        it.push(stmt);
+      let extra = self.split_off_extra_declarators(&mut stmt, false);
+      it.push(stmt);
+      if let Some(extra) = extra {
+        it.extend(extra);
       }
     }
   }
@@ -367,5 +349,35 @@ impl<'ast> GetAllocator<'ast> for PreProcessor<'ast, '_> {
   #[inline]
   fn allocator(&self) -> &'ast Allocator {
     self.ast_builder.allocator()
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use oxc::{parser::Parser, semantic::SemanticBuilder, span::SourceType};
+
+  #[test]
+  fn split_preserves_first_declaration_ids() {
+    let allocator = Allocator::default();
+    let source = "var first, second; export const third = 3, fourth = 4;";
+    let mut program = Parser::new(&allocator, source, SourceType::mjs()).parse().program;
+    let _ = SemanticBuilder::new().build(&program);
+    let var_id = program.body[0].node_id();
+    let Statement::ExportDeclaration(export) = &program.body[1] else { panic!() };
+    let export_id = export.node_id();
+    let inner_id = export.declaration.node_id();
+
+    PreProcessor::new(&allocator, false, None, false).visit_program(&mut program);
+
+    assert_eq!(program.body.len(), 4);
+    assert_eq!(program.body[0].node_id(), var_id);
+    assert_ne!(program.body[1].node_id(), var_id);
+    let Statement::ExportDeclaration(first) = &program.body[2] else { panic!() };
+    let Statement::ExportDeclaration(second) = &program.body[3] else { panic!() };
+    assert_eq!(first.node_id(), export_id);
+    assert_eq!(first.declaration.node_id(), inner_id);
+    assert_ne!(second.node_id(), export_id);
+    assert_ne!(second.declaration.node_id(), inner_id);
   }
 }
