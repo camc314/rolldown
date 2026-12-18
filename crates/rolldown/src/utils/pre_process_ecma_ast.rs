@@ -289,6 +289,7 @@ impl PreProcessEcmaAst {
       .with_mut(|WithMutFields { program, allocator, .. }| {
         let mut pre_processor = PreProcessor::new(
           allocator,
+          program,
           Some(&bundle_options.drop_labels),
           bundle_options.experimental.is_import_defer_enabled(),
         );
